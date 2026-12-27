@@ -1,97 +1,100 @@
 # Twiggy Genie
 
-Twiggy Genie is a food-ordering assistant with a React/Vite frontend, an authenticated Express API, PostgreSQL persistence, a Gemini Interactions API chat route, and eight MCP tools.
+**A guarded food-ordering agent, commerce API, and authenticated remote MCP server.**
 
-## Status and verification
+Twiggy Genie lets a user describe a meal in natural language, discover matching restaurants and dishes, edit a cart across turns, review an order, explicitly confirm it, and track its simulated delivery. Genie uses the same commerce capabilities exposed to external MCP clients; diet and allergen decisions are enforced by the application, not left to the language model.
 
-- Local frontend: `http://localhost:5173`
-- Local API: `http://localhost:3000`; database-backed health check: `GET /health`
-- Local MCP endpoint: `http://localhost:3000/mcp`
-- Hosted URLs: not deployed from this workspace
-- MCP protocol smoke test: passed locally
-- Gemini Interactions protocol test: passed with a mocked provider (no external request)
-- Eval dataset validation: 30 intents validated
-- Live Gemini eval metrics: not run; see [Evals](#evals)
+## Product at a glance
 
-## Local setup
+| Component | Responsibility | Hosted target |
+| --- | --- | --- |
+| **Twiggy Commerce API** | Identity, profiles, restaurant and menu search, carts, confirmations, orders, and status simulation | Render Web Service |
+| **Twiggy MCP server** | Per-user, typed commerce tools over Streamable HTTP | Same API service at `/mcp` |
+| **Genie** | React ordering experience with conversational history, visible tool traces, cart, and order tracker | Vercel static frontend |
+| **Persistence and model** | PostgreSQL/Supabase data; Gemini function calling through the Interactions API | Managed PostgreSQL and Gemini API |
 
-Requirements: Node.js and a reachable PostgreSQL database.
+The catalog is seeded from the supplied dataset: **120 restaurants, 3,000 dishes, and 40 evaluation intents**. The project includes the JSON files used by seeding and evaluation.
 
-1. Install the backend and frontend dependencies:
+### Submission coverage
 
-   ```sh
-   npm install
-   npm install --prefix frontend
-   ```
+| Brief area | Implementation |
+| --- | --- |
+| **M1 — Auth and profile** | Signup/login, hashed passwords, signed JWTs, profile preferences, and user-scoped carts and orders. |
+| **M2 — Commerce API** | Restaurant filters, menus, delivery estimates, cart operations, closed-restaurant checks, order lifecycle simulation, and cancellation. |
+| **M3 — MCP server** | Eight typed tools, bearer authentication per user, confirmation-bound placement, and a Streamable HTTP client smoke test using the official TypeScript SDK. |
+| **M4 — Genie agent** | Gemini Interactions API function calling over the MCP tool implementation, recent-turn context, visible tool traces, cart preview, and server-verified consent. |
+| **M5 — Guardrails** | Deterministic diet/allergen checks, closed-restaurant checks, single-use order confirmations, high-value reconfirmation, and untrusted catalog-data handling. |
+| **M6 — Evals** | Runner for 30 of the 40 supplied intents, with per-intent checks and aggregate task success, violations, tool calls, and latency. Provider cost is not measured. |
 
-2. Create a local `.env` file and set the variables listed below. Never commit an environment file or paste its values into issue trackers or chat.
+## Hosted status
 
-   - Set `DATABASE_URL` to your PostgreSQL URL, or set `SUPABASE_DATABASE_URL`. If both are set, runtime and seed commands prefer `SUPABASE_DATABASE_URL`.
-   - Set `GEMINI_API_KEY` for chat. `GEMINI_MODEL` is optional and defaults to `gemini-4-hydrogen`.
-   - `JWT_SECRET` is required in production. Local development uses a built-in development fallback if it is omitted.
-   - `PORT` is optional locally; the default is `3000`.
+**A verified public demo is not available yet.** The current Vercel deployment reports `FUNCTION_INVOCATION_FAILED`; it is not a working demo. The frontend must be deployed from the repository's `frontend/` directory, and `VITE_API_URL` must point to a deployed API. The Express/MCP API and database must be healthy before Genie can authenticate or place orders. Publish a production URL only after those checks pass.
 
-3. Initialize the schema and catalog, then start the backend:
+## User and API contracts
 
-   ```sh
-   npm run seed
-   npm start
-   ```
+### Authentication
 
-   Seeding applies `src/db/schema.sql` and upserts the bundled restaurants and dishes. It does not erase user, cart, or order records. The API checks database connectivity before listening; it does not automatically create the schema on startup.
+- `POST /api/auth/signup` creates a user and returns a JWT.
+- `POST /api/auth/login` verifies a password and returns a JWT.
+- `GET /api/auth/me` and `PATCH /api/auth/profile` read and update the authenticated profile.
+- Protected REST calls and MCP requests use `Authorization: Bearer <TOKEN>`.
+- Production requires `JWT_SECRET`. Passwords are hashed; user records own their carts, confirmations, and orders.
 
-4. In a second terminal, start the frontend:
+### Automated evaluation token
 
-   ```sh
-   npm --prefix frontend run dev
-   ```
-
-   The frontend defaults to `http://localhost:3000` for its API. To point it elsewhere, set `VITE_API_URL` before starting Vite. In PowerShell:
-
-   ```powershell
-   $env:VITE_API_URL = "https://<backend-host>"
-   npm --prefix frontend run dev
-   ```
-
-### Optional database migration
-
-Use `npm run db:migrate` only when copying an existing PostgreSQL database into a new, empty Supabase database. Configure `DATABASE_URL` as the source and `SUPABASE_DATABASE_URL` as the destination. The command creates/applies the schema and copies restaurants, dishes, users, carts, cart items, order confirmations, and orders in one transaction. It refuses to copy if any destination table already contains rows and does not run automatically during startup or deployment. For a new empty database, use `npm run seed` instead.
-
-## Eval-user token and protected API
-
-`POST /api/eval/token` is an unauthenticated, evaluation-only endpoint that creates a persistent eval user and returns its bearer token. Example request:
+The challenge contract is implemented by `POST /api/eval/token`. It is unauthenticated and creates a fresh persistent evaluation user; use a test database and do not expose the returned token.
 
 ```sh
-curl -X POST http://localhost:3000/api/eval/token \
+curl -X POST "https://<API_ORIGIN>/api/eval/token" \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
 
-The response shape is `{"token":"<TOKEN>"}`. Use that token for protected endpoints:
+Response shape:
+
+```json
+{"token":"<TOKEN>"}
+```
+
+Use the token with protected routes, for example:
 
 ```sh
-curl http://localhost:3000/api/cart \
+curl "https://<API_ORIGIN>/api/cart" \
   -H "Authorization: Bearer <TOKEN>"
 ```
 
-The eval runner creates a separate user for each intent and does not clean those users up afterward; use a test database. Do not expose eval tokens in logs or source control.
+### Commerce endpoints
 
-## MCP client
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/restaurants` | Search by `city`, `cuisine`, `query`, `minRating`, `vegOnly`, `maxPrice`, and `maxEta`. |
+| `GET /api/restaurants/:id/menu` | Return the menu with user-specific diet and allergen safety results. |
+| `GET /api/cart` | Read the authenticated user's cart and total. |
+| `POST /api/cart/items` | Add a dish after restaurant and safety checks. |
+| `PATCH /api/cart/items/:dishId` / `DELETE /api/cart/items/:dishId` | Change quantity or remove a cart item. |
+| `POST /api/orders/preview` | Create a five-minute confirmation bound to the current cart. |
+| `POST /api/orders` | Place an order only with a valid confirmation ID; high-value orders require a second confirmation. |
+| `GET /api/orders/:id` / `POST /api/orders/:id/cancel` | Read simulated progress or cancel an eligible order. |
+| `GET /health` | Check API and PostgreSQL readiness; returns failure when the database is unavailable. |
 
-The authenticated Streamable HTTP endpoint is `/mcp`. Obtain a bearer token as above, then connect with a client that supports Streamable HTTP and custom headers. For example, MCP Inspector can connect to `http://localhost:3000/mcp` with:
+### MCP client connection
+
+The remote MCP endpoint is `https://<API_ORIGIN>/mcp`. Connect using Streamable HTTP and send the user's bearer token on MCP requests. MCP Inspector configuration:
 
 ```text
-Authorization: Bearer <TOKEN>
+Transport: Streamable HTTP
+URL: https://<API_ORIGIN>/mcp
+Header: Authorization: Bearer <TOKEN>
 ```
 
-A generic remote-server configuration (client-specific formats may differ) looks like:
+A generic configuration for clients supporting remote HTTP MCP servers is:
 
 ```json
 {
   "mcpServers": {
     "twiggy-genie": {
       "type": "http",
-      "url": "http://localhost:3000/mcp",
+      "url": "https://<API_ORIGIN>/mcp",
       "headers": {
         "Authorization": "Bearer <TOKEN>"
       }
@@ -100,61 +103,90 @@ A generic remote-server configuration (client-specific formats may differ) looks
 }
 ```
 
-The server registers `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`. The `place_order` tool is marked destructive. Clients should ask for approval after showing the preview; orders above ₹2,000 require a second explicit user confirmation. The protocol test uses the official MCP SDK client and checks authentication, tool schemas, preview, reconfirmation, and single-use orders.
+Exact configuration shape varies by MCP client. The server exposes:
 
-## Evals and tests
+1. `search_restaurants`
+2. `get_menu`
+3. `add_to_cart`
+4. `view_cart`
+5. `preview_order`
+6. `place_order`
+7. `track_order`
+8. `cancel_order`
 
-Validate the bundled intent data without contacting the backend or Gemini:
+`place_order` is annotated as destructive. An MCP host should obtain user approval after showing the preview; for a total above ₹2,000, it must obtain a second explicit approval.
+
+## Safety, consent, and order lifecycle
+
+- **Diet:** vegetarian users cannot add egg or non-vegetarian dishes; Jain users require Jain-friendly dishes; eggetarian users cannot add meat or seafood.
+- **Allergens:** checks are case-insensitive. If a user has configured allergens and a dish's allergen metadata is missing, the dish is blocked.
+- **Restaurant availability:** closed restaurants are rejected when adding items and checked again at order placement.
+- **Order consent:** Genie must preview first and cannot place an order in response to a model-generated tool call. A separate affirmative user message is required; the server validates the current cart and confirmation.
+- **Replay and race protection:** confirmations expire after five minutes, are bound to cart contents, are locked during placement, and are marked single-use in the database transaction.
+- **High-value orders:** totals above ₹2,000 require a second explicit confirmation after the first confirmation is recorded.
+- **Prompt injection:** restaurant descriptions are treated as untrusted catalog data and wrapped before they are supplied to the model. The same deterministic checks still apply to tool results and placement.
+- **Budget behavior:** Genie receives the profile budget and is instructed to use price filters and inspect the cart total. A hard server-side maximum-budget rejection is not currently implemented.
+
+Orders are simulated; the application does not charge a payment method or send orders to real restaurants.
+
+## Evaluation and quality checks
+
+Validate the supplied intent data:
 
 ```sh
 npx tsx eval/run_evals.ts --validate-only
 ```
 
-Run the live eval after the API, seeded database, and Gemini configuration are available. In PowerShell:
+Run the end-to-end evaluation against a deployed API and a test database. Set `API_BASE` to the API's HTTPS origin before running:
 
 ```powershell
-$env:API_BASE = "http://localhost:3000"
+$env:API_BASE = "https://<API_ORIGIN>"
 npx tsx eval/run_evals.ts
 ```
 
-For a hosted API, replace the `API_BASE` value with its HTTPS origin. The runner evaluates the first 30 intents (at least 25), prints per-intent checks and aggregate metrics, and only evaluates expectations present in the dataset. Latency is measured; provider cost is not. A live run uses the configured Gemini provider and creates persistent eval users, so it may consume provider quota and should use a test database.
+The runner evaluates the first 30 intents, creates a separate persistent evaluation user per intent, and reports task success, expectation checks, constraint violations, average tool calls, and latency. Its cost field explicitly reports that provider cost is not measured. Run it only with an available Gemini configuration; it may consume provider quota and leave evaluation users in the database.
 
-| Check | Result |
+| Verification | Result |
 | --- | --- |
-| `npm run build` (backend TypeScript) | Pass |
-| `npm --prefix frontend run build` | Pass |
-| `npm --prefix frontend run lint` | Pass |
-| `npm run test:mcp` | Pass |
-| `npm run test:gemini` | Pass; mocked, no external request |
-| `npx tsx eval/run_evals.ts --validate-only` | Pass; 30 intents |
-| Live Gemini eval metrics | Not run; requires configured API, database, and provider credentials |
+| Backend TypeScript build — `npm run build` | Pass |
+| Frontend type-check and production build — `npm --prefix frontend run build` | Pass |
+| Frontend lint — `npm --prefix frontend run lint` | Pass |
+| MCP protocol test — `npm run test:mcp` | Pass; authentication, schemas, preview, reconfirmation, and replay checks |
+| Gemini protocol test — `npm run test:gemini` | Pass; provider is mocked, no external request |
+| Intent data validation — `npx tsx eval/run_evals.ts --validate-only` | Pass; 30 intents validated |
+| Live end-to-end intent metrics | Not run; no verified hosted API/provider evaluation, so no task-success, latency, or cost figures are claimed |
 
-Run the local MCP and Gemini protocol checks with `npm run test:mcp` and `npm run test:gemini`.
+## Deployment configuration
 
-## Deployment
+### Render — API and MCP
 
-No hosted deployment or public GitHub push has been performed from this workspace.
-
-### Render backend
-
-- Create a Web Service from the repository root.
+- Repository root: project root.
 - Build command: `npm install && npm run build`
 - Start command: `npm start`
-- Health-check path: `/health` (returns success only when PostgreSQL is reachable)
-- Configure `DATABASE_URL` or `SUPABASE_DATABASE_URL`, `JWT_SECRET`, and `GEMINI_API_KEY`; `GEMINI_MODEL` is optional. Render supplies `PORT`.
-- Initialize a new database once with `npm run seed`, or use the optional one-time migration above. Do not run migration or seeding as an every-deploy/start command.
+- Health-check path: `/health`
+- Configure `DATABASE_URL` or `SUPABASE_DATABASE_URL`, `JWT_SECRET`, and `GEMINI_API_KEY` in the service's secret environment settings. `GEMINI_MODEL` is optional; the application defaults to `gemini-4-hydrogen`. Render supplies `PORT`.
+- Initialize a new database once with `npm run seed`; this applies the schema and upserts the bundled catalog.
 
-### Vercel frontend
+### Vercel — Genie frontend
 
-- Import the same repository with the project root set to `frontend`.
-- Use the Vite build command `npm run build` and output directory `dist`.
-- Set `VITE_API_URL` to the backend HTTPS origin. It is a public frontend setting; do not put credentials in any `VITE_*` variable.
-- Verify signup/login, chat, cart, and order tracking against the deployed API.
+- Import the repository with **Root Directory** set to `frontend` and framework preset **Vite**.
+- Build command: `npm run build`; output directory: `dist`.
+- Set `VITE_API_URL` to the public HTTPS origin of the Render API. This value is embedded in the browser bundle, so it must be a public origin only—never a credential or private key.
+- Verify the deployed frontend can reach `/health`, authenticate, chat, update the cart, and track an order.
 
-### UptimeRobot
+### PostgreSQL, optional migration, and uptime
 
-Create an HTTP(S) monitor for `https://<render-host>/health` at a plan-supported interval (for example, five minutes). Confirm the monitor reports success after the database and backend are deployed. Monitoring is not a substitute for checking the hosting provider's sleep and availability policies.
+Runtime database selection prefers `SUPABASE_DATABASE_URL`, then `DATABASE_URL`; Supabase connections use certificate-verified TLS. The API does not create schema during startup.
 
-### Git and environment-file hygiene
+For a new database, use `npm run seed`. For an optional one-time migration, set `DATABASE_URL` as the source and `SUPABASE_DATABASE_URL` as the destination, then run `npm run db:migrate`. Migration copies restaurants, dishes, users, carts, cart items, order confirmations, and orders transactionally, and refuses a destination containing rows. Do not run it as an every-deploy command.
 
-`.gitignore` ignores `.env` and `.env.*` files, including `.env.example`. Before pushing, verify that no environment file is staged or tracked and that no credentials appear in commit history.
+Configure UptimeRobot to monitor `https://<API_ORIGIN>/health` at an interval allowed by the hosting plan. A successful health response requires PostgreSQL to be reachable.
+
+## Known scope boundaries
+
+- Tool-call traces are visible in Genie; replies are request/response, not token-streamed.
+- The order tracker refreshes status by polling; it does not push status through SSE or WebSockets.
+- Preference memory from historical orders, voice ordering, group carts, weather-based suggestions, and automatic Hinglish responses are not implemented and are not claimed as working bonuses.
+- `.gitignore` excludes `.env` and `.env.*` files. Configure provider secrets through the hosting provider's secret settings; no environment file is required in the repository.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for request flows, trust boundaries, persistence, and confirmation locking.
